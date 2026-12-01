@@ -248,6 +248,10 @@ function weekWorked(empId, ref = new Date()) {
   return entriesOf(empId).filter(e => { const d = new Date(e.in); return d >= ws && d < we; }).reduce((a, e) => a + workedMin(e), 0);
 }
 
+// Jornadas que hay en un día trabajado: las que caben en lo trabajado (un turno doble de 8 h con jornada de 4 h = 2)
+const dayJornadas = (worked, jm) => (jm > 0 ? Math.max(1, Math.round(worked / jm)) : 1);
+// Jornadas previstas (en unidades de jornada) para j jornadas, cuando ya se han usado `used` de las reqJ de contrato
+function expectedFor(used, j, reqJ) { let e = 0; for (let k = 0; k < j; k++) e += Math.max(0, Math.min(1, reqJ - used - k)); return e; }
 // Total semanal que ve el empleado: mismo criterio que el saldo del informe. La jornada en curso cuenta tal cual.
 function weekCounted(empId, emp, ref = new Date()) {
   const ws = weekStart(ref), we = new Date(ws); we.setDate(we.getDate() + 7);
@@ -255,11 +259,14 @@ function weekCounted(empId, emp, ref = new Date()) {
   entriesOf(empId).filter(e => { const d = new Date(e.in); return d >= ws && d < we; }).forEach(e => { const d = ymd(new Date(e.in)); (byDay[d] = byDay[d] || []).push(e); });
   const rank = d => (workdays(emp).includes(parseYmd(d).getDay()) ? 0 : 1);
   const jm = jornadaMin(emp), req = jornadas(emp);
-  return Object.keys(byDay).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).reduce((sum, d, i) => {
+  let used = 0;
+  return Object.keys(byDay).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).reduce((sum, d) => {
     const worked = byDay[d].reduce((a, e) => a + workedMin(e), 0);
+    const j = dayJornadas(worked, jm);
+    const exp = Math.round(expectedFor(used, j, req) * jm);
+    used += j;
     if (byDay[d].some(e => !e.out)) return sum + worked;
-    const exp = Math.round(Math.max(0, Math.min(1, req - i)) * jm);
-    return sum + (Math.abs(Math.floor(worked + 1e-6) - exp) > TOL ? worked : exp);
+    return sum + (Math.abs(Math.floor(worked + 1e-6) - exp) > TOL * j ? worked : exp);
   }, 0);
 }
 
@@ -321,17 +328,22 @@ function computeReport(empId, o) {
     // posibles normales; las de más (preferentemente sábados/domingos/festivos marcados o días no laborables) son extra.
     // Regla: una diferencia de hasta TOL min no cuenta; si la supera, cuenta íntegra (a favor o en contra).
     // Se usan minutos completos, los mismos que muestra el Excel.
+    // Un día de turno doble cuenta como 2 jornadas (con 2 jornadas previstas y TOL min de margen por cada una).
     const rank = d => (d.possible && !d.special ? 0 : d.possible ? 1 : 2);
     const ranked = w.days.filter(d => d.worked > 0).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date));
-    ranked.forEach((d, i) => {
-      d.expected = Math.round(Math.max(0, Math.min(1, w.reqJ - i)) * jm);
+    let used = 0;
+    ranked.forEach(d => {
+      const j = dayJornadas(d.worked, jm);
+      d.jornadas = j;
+      d.expected = Math.round(expectedFor(used, j, w.reqJ) * jm);
+      used += j;
       const x = Math.floor(d.worked + 1e-6) - d.expected;
-      if (Math.abs(x) <= TOL) return;
+      if (Math.abs(x) <= TOL * j) return;
       if (x > 0) { if (d.special) d.otF = x; else d.otL = x; } else d.def = -x;
       w.otL += d.otL; w.otF += d.otF; w.def += d.def;
-      w.balanceDetail.push(`${dayShort(d.date)}: ${fmtSigned(x)}`);
+      w.balanceDetail.push(`${dayShort(d.date)}${j > 1 ? ` (${j} jornadas)` : ''}: ${fmtSigned(x)}`);
     });
-    const missing = Math.round(Math.max(0, w.reqJ - ranked.length) * jm); // jornadas de contrato no trabajadas
+    const missing = Math.round(Math.max(0, w.reqJ - used) * jm); // jornadas de contrato no trabajadas
     if (missing > TOL) { w.def += missing; w.balanceDetail.push(`Jornadas sin trabajar: ${fmtSigned(-missing)}`); }
     w.balance = w.otL + w.otF - w.def;
     w.red = w.expected > 0 && w.balance < 0;
@@ -852,6 +864,7 @@ async function exportExcel() {
         if (d.ents.length > 1) obs.push(`${d.ents.length} tramos: ${d.ents.map(x => `${hm(new Date(x.in))}–${hm(new Date(x.out))}`).join(', ')}`);
         d.edits.forEach(x => obs.push(`${x.by === 'admin' ? 'Corregido por la empresa' : 'Modificado por el empleado'}${x.oldIn ? ` (antes ${hm(new Date(x.oldIn))}–${x.oldOut ? hm(new Date(x.oldOut)) : 'sin salida'})` : ' (añadido)'}${x.reason ? `: ${x.reason}` : ''}`));
         if (d.open) obs.push('Fichaje de entrada sin salida');
+        if (d.jornadas > 1) obs.push(`Cuenta como ${d.jornadas} jornadas`);
         if (d.outside) obs.push('Antes del periodo elegido: se incluye para completar la semana');
         const row = ws.getRow(rn++);
         const vals = [dayLabel(d.date), d.type, first ? hm(new Date(first.in)) : '---', last ? hm(new Date(last.out)) : '---', t(d.worked), t(d.expected), t(d.otL), t(d.otF), obs.join(' · ')];
