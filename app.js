@@ -272,6 +272,14 @@ function nationalHolidays(y) {
 }
 
 /* ---------- cálculo del informe ---------- */
+// Días que abarca el informe: las semanas (lunes a domingo) cuyo domingo cae dentro del periodo elegido
+function reportRange(o) {
+  const f = parseYmd(o.from), t = parseYmd(o.to);
+  const firstSun = new Date(f); firstSun.setDate(f.getDate() + (7 - f.getDay()) % 7);
+  const start = new Date(firstSun); start.setDate(firstSun.getDate() - 6);
+  const lastSun = new Date(t); lastSun.setDate(t.getDate() - t.getDay());
+  return { from: ymd(start), to: ymd(lastSun) };
+}
 function computeReport(empId, o) {
   const emp = S.employees[empId];
   const hol = new Set(o.fest ? o.holidays : []);
@@ -281,15 +289,17 @@ function computeReport(empId, o) {
     if (!e.out) { openDays.add(d); continue; }
     (byDay[d] = byDay[d] || []).push(e);
   }
+  // Semanas completas de lunes a domingo: cada semana cuenta en el periodo en el que termina (su domingo)
+  const rg = reportRange(o);
   const days = [];
-  for (let d = parseYmd(o.from); d <= parseYmd(o.to); d.setDate(d.getDate() + 1)) {
+  for (let d = parseYmd(rg.from); rg.from <= rg.to && d <= parseYmd(rg.to); d.setDate(d.getDate() + 1)) {
     const s = ymd(d), dw = d.getDay();
     const ents = byDay[s] || [];
     const isHol = hol.has(s);
     const special = (o.sat && dw === 6) || (o.sun && dw === 0) || isHol;
     const possible = workdays(emp).includes(dw);
     const type = isHol ? 'Festivo' : dw === 6 ? 'Sábado' : dw === 0 ? 'Domingo' : possible ? 'Laborable' : 'No laborable';
-    days.push({ date: s, dw, ents, special, isHol, possible, type, expected: 0, worked: ents.reduce((a, e) => a + workedMin(e), 0),
+    days.push({ date: s, dw, ents, special, isHol, possible, type, outside: s < o.from, expected: 0, worked: ents.reduce((a, e) => a + workedMin(e), 0),
       otL: 0, otF: 0, def: 0, open: openDays.has(s), edits: ents.flatMap(e => (e.edits || []).map(x => ({ ...x }))) });
   }
   const weeks = [];
@@ -299,57 +309,33 @@ function computeReport(empId, o) {
     if (!w || w.key !== k) { w = { key: k, days: [] }; weeks.push(w); }
     w.days.push(day);
   }
-  const possN = workdays(emp).length, jm = jornadaMin(emp);
+  const jm = jornadaMin(emp);
   for (const w of weeks) {
     w.worked = w.days.reduce((a, d) => a + d.worked, 0);
-    // jornadas exigidas: proporcional a los días posibles incluidos en el periodo, menos una por festivo en día posible
-    const inWeek = w.days.filter(d => d.possible).length;
-    const holOff = o.fest && emp.holMode !== 'keep' ?w.days.filter(d => d.possible && d.isHol).length : 0;
-    w.reqJ = Math.max(0, jornadas(emp) * inWeek / possN - holOff);
+    // jornadas de contrato de la semana: una menos por cada festivo en día posible si su ficha lo indica
+    const holOff = o.fest && emp.holMode !== 'keep' ? w.days.filter(d => d.possible && d.isHol).length : 0;
+    w.reqJ = Math.max(0, jornadas(emp) - holOff);
     w.expected = w.reqJ * jm;
-    w.otL = 0; w.otF = 0; w.def = 0;
-    const workedDays = w.days.filter(d => d.worked > 0);
-    w.jornadas = workedDays.length;
-    if (emp.mode === 'day') {
-      // las jornadas de contrato se cubren primero con días posibles normales; las jornadas de más
-      // (preferentemente sábados/domingos/festivos marcados o días no laborables) son extra
-      const rank = d => (d.possible && !d.special ? 0 : d.possible ? 1 : 2);
-      const ranked = [...workedDays].sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date));
-      ranked.forEach((d, i) => {
-        d.expected = Math.max(0, Math.min(1, w.reqJ - i)) * jm;
-        const x = d.worked - d.expected;
-        if (x > TOL) { if (d.special) d.otF = x - TOL; else d.otL = x - TOL; } // solo cuenta lo que pasa del margen
-        if (d.expected > d.worked) d.def = d.expected - d.worked;
-        w.otL += d.otL; w.otF += d.otF; w.def += d.def;
-      });
-      w.missing = Math.max(0, w.reqJ - ranked.length) * jm; // jornadas de contrato no trabajadas
-      w.def += w.missing;
-    } else {
-      // contrato semanal: se aceptan TOL minutos de más por cada jornada trabajada en la semana
-      const diff = w.worked - w.expected;
-      const margin = TOL * Math.max(1, w.jornadas);
-      if (diff > margin) {
-        const ot = diff - margin; // solo cuenta lo que pasa del margen
-        const specialWorked = w.days.filter(d => d.special).reduce((a, d) => a + d.worked, 0);
-        w.otF = Math.min(ot, specialWorked); w.otL = ot - w.otF;
-        let left = w.otF;
-        for (const d of w.days) if (d.special && left > 0) { d.otF = Math.min(d.worked, left); left -= d.otF; }
-      } else if (diff < 0) w.def = -diff;
-    }
-    w.red = w.expected > 0 && w.worked < w.expected;
-    // Saldo semanal por jornadas: las diferencias de hasta TOL min se ignoran; las mayores cuentan íntegras, a favor o en contra.
+    w.otL = 0; w.otF = 0; w.def = 0; w.balanceDetail = [];
+    // Cada jornada trabajada se compara con su jornada de contrato. Las jornadas de contrato se cubren primero con días
+    // posibles normales; las de más (preferentemente sábados/domingos/festivos marcados o días no laborables) son extra.
+    // Regla: una diferencia de hasta TOL min no cuenta; si la supera, cuenta íntegra (a favor o en contra).
     // Se usan minutos completos, los mismos que muestra el Excel.
-    const rankB = d => (d.possible && !d.special ? 0 : d.possible ? 1 : 2);
-    const rankedB = [...workedDays].sort((a, b) => rankB(a) - rankB(b) || a.date.localeCompare(b.date));
-    w.balance = 0; w.balanceDetail = [];
-    rankedB.forEach((d, i) => {
-      const x = Math.floor(d.worked + 1e-6) - Math.round(Math.max(0, Math.min(1, w.reqJ - i)) * jm);
-      if (Math.abs(x) > TOL) { w.balance += x; w.balanceDetail.push(`${dayShort(d.date)}: ${fmtSigned(x)}`); }
+    const rank = d => (d.possible && !d.special ? 0 : d.possible ? 1 : 2);
+    const ranked = w.days.filter(d => d.worked > 0).sort((a, b) => rank(a) - rank(b) || a.date.localeCompare(b.date));
+    ranked.forEach((d, i) => {
+      d.expected = Math.round(Math.max(0, Math.min(1, w.reqJ - i)) * jm);
+      const x = Math.floor(d.worked + 1e-6) - d.expected;
+      if (Math.abs(x) <= TOL) return;
+      if (x > 0) { if (d.special) d.otF = x; else d.otL = x; } else d.def = -x;
+      w.otL += d.otL; w.otF += d.otF; w.def += d.def;
+      w.balanceDetail.push(`${dayShort(d.date)}: ${fmtSigned(x)}`);
     });
-    const missingB = Math.round(Math.max(0, w.reqJ - rankedB.length) * jm);
-    if (missingB > TOL) { w.balance -= missingB; w.balanceDetail.push(`Jornadas sin trabajar: ${fmtSigned(-missingB)}`); }
-  }
-  const T = { expected: 0, worked: 0, otL: 0, otF: 0, def: 0 };
+    const missing = Math.round(Math.max(0, w.reqJ - ranked.length) * jm); // jornadas de contrato no trabajadas
+    if (missing > TOL) { w.def += missing; w.balanceDetail.push(`Jornadas sin trabajar: ${fmtSigned(-missing)}`); }
+    w.balance = w.otL + w.otF - w.def;
+    w.red = w.expected > 0 && w.balance < 0;
+  }  const T = { expected: 0, worked: 0, otL: 0, otF: 0, def: 0 };
   for (const w of weeks) { T.expected += w.expected; T.worked += w.worked; T.otL += w.otL; T.otF += w.otF; T.def += w.def; }
   T.ordinary = T.worked - T.otL - T.otF;
   T.redWeeks = weeks.filter(w => w.red).length; T.weeks = weeks.filter(w => w.expected > 0).length;
@@ -733,7 +719,8 @@ function reportOpts() {
 function adminReport() {
   const list = emps(true), o = reportOpts();
   const valid = o.from && o.to && o.from <= o.to;
-  const ready = valid && needMonths(o.from, o.to);
+  const rg = valid ? reportRange(o) : null, hasWeeks = valid && rg.from <= rg.to;
+  const ready = hasWeeks && needMonths(rg.from, rg.to);
   const res = ready ? o.sel.map(id => computeReport(id, o)) : [];
   const presets = [['thisMonth', 'Este mes'], ['lastMonth', 'Mes anterior'], ['last4', 'Últimas 4 semanas'], ['year', 'Este año']];
   return `<div class="rep">
@@ -742,7 +729,7 @@ function adminReport() {
         <div class="grid2"><div class="field"><label for="r-from">Desde</label><input class="input" type="date" id="r-from" value="${o.from}"></div>
         <div class="field"><label for="r-to">Hasta</label><input class="input" type="date" id="r-to" value="${o.to}"></div></div>
         <div class="chips">${presets.map(([k, l]) => `<button class="chip" data-act="preset" data-p="${k}">${l}</button>`).join('')}</div>
-        ${valid ? '' : '<p class="err">La fecha «Desde» debe ser anterior a «Hasta».</p>'}
+        ${!valid ? '<p class="err">La fecha «Desde» debe ser anterior a «Hasta».</p>' : !hasWeeks ? '<p class="err">El periodo no incluye ningún domingo, así que no termina ninguna semana en él.</p>' : `<p class="hint">Se calculan semanas completas, de lunes a domingo, y cada una cuenta en el periodo en el que termina. Este informe incluye del <b>${esc(dayShort(rg.from))}</b> al <b>${esc(dayShort(rg.to))}</b>.</p>`}
       </section>
       <section class="panel fs"><h3>Empleados</h3>
         <div class="chips">${list.map(([id, e]) => `<button class="chip" data-act="selEmp" data-id="${id}" aria-pressed="${o.sel.includes(id)}">${esc(e.name)}</button>`).join('')}</div>
@@ -757,8 +744,8 @@ function adminReport() {
         </div>
         ${o.fest ? `<div class="fs" style="gap:8px;border-top:1px solid var(--line);padding-top:12px">
           <span class="lbl">Días festivos del periodo</span>
-          <div class="row" style="gap:8px"><input class="input" type="date" id="r-hol" min="${o.from}" max="${o.to}" style="width:auto"><button class="btn sm" data-act="addHol">Añadir</button><button class="btn ghost sm" data-act="natHol">Añadir festivos nacionales</button></div>
-          <div class="chips">${o.holidays.filter(h => h >= o.from && h <= o.to).map(h => `<span class="chip">${esc(dayShort(h))}<button class="x" data-act="delHol" data-d="${h}" aria-label="Quitar ${h}">×</button></span>`).join('') || '<span class="hint">Ningún festivo marcado todavía. Añade también los autonómicos y locales.</span>'}</div>
+          <div class="row" style="gap:8px"><input class="input" type="date" id="r-hol" min="${hasWeeks ? rg.from : o.from}" max="${hasWeeks ? rg.to : o.to}" style="width:auto"><button class="btn sm" data-act="addHol">Añadir</button><button class="btn ghost sm" data-act="natHol">Añadir festivos nacionales</button></div>
+          <div class="chips">${o.holidays.filter(h => h >= (hasWeeks ? rg.from : o.from) && h <= (hasWeeks ? rg.to : o.to)).map(h => `<span class="chip">${esc(dayShort(h))}<button class="x" data-act="delHol" data-d="${h}" aria-label="Quitar ${h}">×</button></span>`).join('') || '<span class="hint">Ningún festivo marcado todavía. Añade también los autonómicos y locales.</span>'}</div>
           <p class="hint">Si un festivo cae en un día laborable posible, cada empleado lo trata según su ficha: se descuenta una jornada de su contrato semanal o mantiene sus horas y las recupera otros días.</p>
         </div>` : ''}
       </section>
@@ -769,12 +756,12 @@ function adminReport() {
     </div>
     <div class="stack">
       <section class="panel fs"><div class="row" style="justify-content:space-between"><h3>Vista previa</h3><button class="btn primary" data-act="export" ${ready && o.sel.length ? '' : 'disabled'}>Generar Excel</button></div>
-        <p class="hint">Se aceptan ${TOL} minutos de más por jornada y solo cuenta como extra lo que pasa de ese margen. Contrato por día: margen de ${TOL} min en cada jornada. Contrato por semana: margen de ${TOL} min × jornadas trabajadas en la semana. Las extra son laborables salvo las hechas en los días marcados arriba. Las semanas en rojo no llegan a las horas de contrato.</p>
+        <p class="hint">Cada jornada se compara con la jornada de contrato: una diferencia de hasta ${TOL} minutos no cuenta; si la supera, cuenta entera, a favor (horas extra) o en contra (horas no trabajadas). Las jornadas de contrato que no se trabajan cuentan como horas no trabajadas. Las extra son laborables salvo las hechas en los días marcados arriba. Las semanas en rojo terminan con saldo negativo.</p>
         ${res.length ? `<div class="tbl-wrap"><table><thead><tr><th>Empleado</th><th class="n">Trabajadas</th><th class="n">Contrato</th><th class="n">Extra lab.</th><th class="n">Extra fest.</th><th class="n">${o.comp ? 'Pendientes' : 'No trabajadas'}</th><th class="n">Sem. en rojo</th></tr></thead><tbody>
           ${res.map(r => { const T = r.T; return `<tr class="${T.redWeeks ? '' : ''}"><td><b>${esc(r.emp.name)}</b></td><td class="n">${fmtHM(T.worked)}</td><td class="n">${fmtHM(T.expected)}</td>
             <td class="n">${fmtHM(o.comp ? T.otLnet : T.otL)}</td><td class="n">${fmtHM(o.comp ? T.otFnet : T.otF)}</td><td class="n">${fmtHM(o.comp ? T.defNet : T.def)}</td>
             <td class="n">${T.redWeeks ? `<span class="pill stop">${T.redWeeks} de ${T.weeks}</span>` : `<span class="pill go">0</span>`}</td></tr>`; }).join('')}
-        </tbody></table></div>` : valid && !ready ? '<div class="empty">Cargando fichajes del periodo…</div>' : '<div class="empty">Elige al menos un empleado.</div>'}
+        </tbody></table></div>` : hasWeeks && !ready ? '<div class="empty">Cargando fichajes del periodo…</div>' : !hasWeeks ? '<div class="empty">Elige un periodo que incluya al menos un domingo.</div>' : '<div class="empty">Elige al menos un empleado.</div>'}
       </section>
       ${res.map(r => `<section class="panel fs"><div class="row" style="justify-content:space-between"><h3>${esc(r.emp.name)}</h3><span class="hint">${esc(contractText(r.emp))}</span></div>
         <div class="tbl-wrap"><table><thead><tr><th>Semana</th><th class="n">Trabajadas</th><th class="n">Contrato</th><th class="n">Extra lab.</th><th class="n">Extra fest.</th></tr></thead><tbody>
@@ -794,7 +781,8 @@ async function exportExcel() {
   if (typeof ExcelJS === 'undefined') { toast('No se ha podido cargar el generador de Excel. Recarga la página.'); return; }
   const o = reportOpts(), co = S.company || {};
   const c = { company: co.name, cif: co.cif, center: co.center };
-  await ensureMonths(o.from, o.to);
+  const rg = reportRange(o);
+  await ensureMonths(rg.from, rg.to);
   const res = o.sel.map(id => computeReport(id, o));
   const wb = new ExcelJS.Workbook(); wb.creator = 'Tictac'; wb.created = new Date();
   const K = { ink: 'FF151A2D', head: 'FF2B3280', red: 'FFF9DCD8', redInk: 'FF9E2B22', amber: 'FFFCEFD2', grey: 'FFEFF1F6', week: 'FFE4E7F1', line: 'FFD5D9E3', white: 'FFFFFFFF', muted: 'FF6B7185' };
@@ -802,8 +790,9 @@ async function exportExcel() {
   const thin = { style: 'thin', color: { argb: K.line } };
   const box = { top: thin, left: thin, bottom: thin, right: thin };
   const H = '[h]:mm', t = m => (m ? m / 1440 : null);
-  const crit = [o.sat && 'Sábados', o.sun && 'Domingos', o.fest && `Festivos (${o.holidays.filter(h => h >= o.from && h <= o.to).length})`].filter(Boolean).join(', ') || 'Ninguno';
-  const interval = `${o.from.split('-').reverse().join('/')} - ${o.to.split('-').reverse().join('/')}`;
+  const crit = [o.sat && 'Sábados', o.sun && 'Domingos', o.fest && `Festivos (${o.holidays.filter(h => h >= rg.from && h <= rg.to).length})`].filter(Boolean).join(', ') || 'Ninguno';
+  const dmy = s => s.split('-').reverse().join('/');
+  const interval = `${dmy(o.from)} - ${dmy(o.to)} (semanas completas del ${dmy(rg.from)} al ${dmy(rg.to)})`;
   const treat = o.comp ? 'Compensar horas no trabajadas con horas extra' : 'Horas trabajadas, extra y no trabajadas por separado';
   const usedNames = new Set();
   const sheetName = n => { let b = (n || 'Empleado').replace(/[\[\]:*?\/\\]/g, ' ').slice(0, 28).trim() || 'Empleado', s = b, i = 2; while (usedNames.has(s.toLowerCase())) s = `${b} ${i++}`; usedNames.add(s.toLowerCase()); return s; };
@@ -828,7 +817,7 @@ async function exportExcel() {
     if (T.redWeeks) row.getCell(vals.length).fill = fill(K.red);
   });
   const nr = 11 + res.length + 1;
-  rs.getCell(`A${nr}`).value = `Horas en formato h:mm. Se aceptan ${TOL} minutos de más por jornada; solo cuenta como extra lo que pasa de ese margen.${o.comp ? ' Las horas no trabajadas solo se compensan con horas extra laborables.' : ''}`;
+  rs.getCell(`A${nr}`).value = `Horas en formato h:mm. Semanas completas de lunes a domingo; cada una cuenta en el periodo en el que termina. En cada jornada, una diferencia de hasta ${TOL} minutos no cuenta; si la supera, cuenta entera.${o.comp ? ' Las horas no trabajadas solo se compensan con horas extra laborables.' : ''}`;
   rs.getCell(`A${nr}`).font = { italic: true, size: 9, color: { argb: K.muted } };
 
   // Una pestaña por empleado
@@ -863,6 +852,7 @@ async function exportExcel() {
         if (d.ents.length > 1) obs.push(`${d.ents.length} tramos: ${d.ents.map(x => `${hm(new Date(x.in))}–${hm(new Date(x.out))}`).join(', ')}`);
         d.edits.forEach(x => obs.push(`${x.by === 'admin' ? 'Corregido por la empresa' : 'Modificado por el empleado'}${x.oldIn ? ` (antes ${hm(new Date(x.oldIn))}–${x.oldOut ? hm(new Date(x.oldOut)) : 'sin salida'})` : ' (añadido)'}${x.reason ? `: ${x.reason}` : ''}`));
         if (d.open) obs.push('Fichaje de entrada sin salida');
+        if (d.outside) obs.push('Antes del periodo elegido: se incluye para completar la semana');
         const row = ws.getRow(rn++);
         const vals = [dayLabel(d.date), d.type, first ? hm(new Date(first.in)) : '---', last ? hm(new Date(last.out)) : '---', t(d.worked), t(d.expected), t(d.otL), t(d.otF), obs.join(' · ')];
         vals.forEach((v, k) => {
@@ -876,7 +866,7 @@ async function exportExcel() {
       }
       const row = ws.getRow(rn++);
       const lbl = `Semana ${w.days[0].date.slice(8)}/${w.days[0].date.slice(5, 7)} – ${w.days[w.days.length - 1].date.slice(8)}/${w.days[w.days.length - 1].date.slice(5, 7)}`;
-      const vals = [lbl, '', '', '', t(w.worked) || 0, t(w.expected) || 0, t(w.otL), t(w.otF), w.red ? `No cumple contrato: faltan ${fmtMin(w.expected - w.worked)}` : (w.expected ? 'Contrato cumplido' : '')];
+      const vals = [lbl, '', '', '', t(w.worked) || 0, t(w.expected) || 0, t(w.otL), t(w.otF), w.red ? `No cumple contrato: saldo ${fmtSigned(w.balance)}` : (w.expected ? 'Contrato cumplido' : '')];
       vals.forEach((v, k) => {
         const cl = row.getCell(k + 1); cl.value = v; cl.border = box; cl.font = { bold: true, color: { argb: w.red && k === 8 ? K.redInk : K.ink } };
         cl.fill = fill(w.red ? K.red : K.week); if (k >= 4 && k <= 7) { cl.numFmt = H; cl.alignment = { horizontal: 'center' }; }
@@ -925,9 +915,10 @@ function adminSettings() {
       <div class="field"><label for="st-pw2">Repítela</label><input class="input" type="password" id="st-pw2" autocomplete="new-password"></div></div>
       <p class="err" id="st-err" hidden></p><div><button class="btn" data-act="savePass">Cambiar contraseña</button></div></section>
     <section class="panel fs"><h3>Reglas de cálculo</h3>
-      <p class="hint">Margen aceptado: <b>${TOL} minutos por jornada</b>. Contrato por día: una jornada genera horas extra si supera lo previsto en más de ${TOL} minutos. Contrato por semana: la semana genera horas extra si supera el contrato en más de ${TOL} minutos por cada jornada trabajada (5 jornadas = 50 min). En ambos casos solo cuenta como extra lo que pasa del margen (ej.: 5 jornadas y 42 h con contrato de 40 h → 1 h 10 min extra).</p>
+      <p class="hint">En cada jornada se compara lo trabajado con la jornada de contrato. Una diferencia de hasta <b>${TOL} minutos</b>, a favor o en contra, no cuenta. Si la supera, cuenta entera: 8 h 17 min con jornada de 8 h son 17 min extra; 7 h 45 min son 15 min no trabajados. Las jornadas de contrato que no se trabajan en la semana cuentan como horas no trabajadas, y las jornadas de más cuentan como extra.</p>
+      <p class="hint">La jornada de contrato es la de la ficha: horas por día, u horas por semana divididas entre las jornadas por semana (16 h en 4 jornadas = 4 h). Revisa que las jornadas por semana de cada ficha sean las reales.</p>
       <p class="hint">Las horas extra son <b>laborables</b> por defecto. Solo se separan como <b>festivos</b> si en el informe marcas sábados, domingos o festivos y las horas se hicieron en esos días. Al compensar, las horas no trabajadas solo se restan de las extra laborables.</p>
-      <p class="hint">Las semanas van de lunes a domingo. Los días laborables posibles no obligan a trabajar: el contrato se mide por horas y jornadas por semana. En contrato por día, cada jornada trabajada se compara con sus horas; si trabaja más jornadas de las de contrato, las de más cuentan como extra, descontando el margen (se eligen primero sábados, domingos o festivos marcados) y si trabaja menos, las jornadas que faltan cuentan como horas no trabajadas. Si el periodo empieza o acaba a mitad de semana, el contrato de esa semana se ajusta a los días posibles incluidos.</p></section>
+      <p class="hint">Las semanas van de lunes a domingo y se calculan siempre completas. Cada semana cuenta en el informe del periodo en el que termina (su domingo): un informe de noviembre incluye la semana del 26 de octubre al 1 de noviembre, y la del 30 de noviembre al 6 de diciembre irá en el de diciembre.</p></section>
   </div>`;
 }
 
@@ -982,8 +973,8 @@ const ACT = {
   selEmp: t => { const o = reportOpts(); const id = t.dataset.id; R.sel = o.sel.includes(id) ? o.sel.filter(x => x !== id) : [...o.sel, id]; render(); },
   crit: t => { R[t.dataset.k] = !R[t.dataset.k]; saveR(); render(); },
   addHol: () => { const v = $('#r-hol').value; if (!v) { toast('Elige una fecha'); return; } if (!R.holidays.includes(v)) R.holidays.push(v); saveR(); render(); },
-  natHol: () => { const y1 = +R.from.slice(0, 4), y2 = +R.to.slice(0, 4); let n = 0;
-    for (let y = y1; y <= y2; y++) for (const h of nationalHolidays(y)) if (h >= R.from && h <= R.to && !R.holidays.includes(h)) { R.holidays.push(h); n++; }
+  natHol: () => { const rg = reportRange(R); const y1 = +rg.from.slice(0, 4), y2 = +rg.to.slice(0, 4); let n = 0;
+    for (let y = y1; y <= y2; y++) for (const h of nationalHolidays(y)) if (h >= rg.from && h <= rg.to && !R.holidays.includes(h)) { R.holidays.push(h); n++; }
     saveR(); render(); toast(n ? `${n} festivo${n > 1 ? 's' : ''} nacional${n > 1 ? 'es' : ''} añadido${n > 1 ? 's' : ''}` : 'No hay festivos nacionales en este periodo'); },
   delHol: t => { R.holidays = R.holidays.filter(h => h !== t.dataset.d); saveR(); render(); },
   export: async t => { t.disabled = true; t.textContent = 'Generando…'; try { await exportExcel(); } catch (e) { console.error(e); toast('No se ha podido generar el informe.'); } render(); },
