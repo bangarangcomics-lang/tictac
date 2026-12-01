@@ -907,7 +907,9 @@ async function exportExcel() {
   }
   const buf = await wb.xlsx.writeBuffer();
   const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const filename = `Horas ${c.company || ''} ${o.from} a ${o.to}.xlsx`.replace(/\s+/g, ' ');
+  // Nombre: "dd-mm a dd-mm.xlsx" (la barra "/" no está permitida en nombres de archivo)
+  const ddmm = s => `${s.slice(8, 10)}-${s.slice(5, 7)}`;
+  const filename = `${ddmm(o.from)} a ${ddmm(o.to)}.xlsx`;
   downloadBlob(blob, filename); toast('Informe generado');
 }
 
